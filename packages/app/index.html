@@ -1,0 +1,40 @@
+<!doctype html>
+<html lang="en" style="background-color: var(--v2-background-bg-deep, #fafafa)">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      name="viewport"
+      content="width=device-width, initial-scale=1, interactive-widget=resizes-content, viewport-fit=cover"
+    />
+    <!-- data-sm lets the MetaProvider replace this pre-load title with the app's <Title> tags. -->
+    <script>
+      // Older Android WebViews (Chrome < 110) lack the ES2023 copy methods the app uses.
+      ;(function (A) {
+        if (!A.toSorted) A.toSorted = function (f) { return this.slice().sort(f) }
+        if (!A.toReversed) A.toReversed = function () { return this.slice().reverse() }
+        if (!A.toSpliced) A.toSpliced = function () { var c = this.slice(); c.splice.apply(c, arguments); return c }
+        if (!A.with) A.with = function (i, v) { var c = this.slice(); c[i < 0 ? c.length + i : i] = v; return c }
+        if (!A.findLast) A.findLast = function (f, t) { for (var i = this.length - 1; i >= 0; i--) if (f.call(t, this[i], i, this)) return this[i] }
+        if (!A.findLastIndex) A.findLastIndex = function (f, t) { for (var i = this.length - 1; i >= 0; i--) if (f.call(t, this[i], i, this)) return i; return -1 }
+      })(Array.prototype)
+    </script>
+    <title data-sm>CastCode</title>
+    <link rel="icon" type="image/x-icon" href="%OPENCODE_FAVICON%" />
+    <link rel="apple-touch-icon" sizes="180x180" href="%OPENCODE_APPLE_TOUCH_ICON%" />
+    <link rel="manifest" href="%BASE_URL%site.webmanifest" crossorigin="use-credentials" />
+    <meta name="theme-color" content="#fafafa" />
+    <meta name="mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta property="og:image" content="/social-share.png" />
+    <meta property="twitter:image" content="%BASE_URL%social-share.png" />
+    <script id="oc-theme-preload-script" src="/oc-theme-preload.js"></script>
+  </head>
+  <body
+    class="antialiased overscroll-none font-(family-name:--font-family-text) text-[13px] font-[440] overflow-hidden bg-v2-background-bg-deep"
+  >
+    <noscript>You need to enable JavaScript to run this app.</noscript>
+    <div id="root" class="flex flex-col h-dvh bg-v2-background-bg-deep p-px"></div>
+    <script src="/src/entry.tsx" type="module"></script>
+  </body>
+</html>
