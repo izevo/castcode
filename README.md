@@ -35,7 +35,7 @@ It installs one file, `castcode`, into `~/.castcode/bin` and adds that folder to
 
 ## Pair with your phone
 
-1. Install [TokenCast](https://github.com/izevo/tokencast/releases/latest/download/TokenCast.apk) on an Android phone, pick a model and tap **Turn on**.
+1. Install [TokenCast](https://github.com/izevo/tokencast/releases/latest/download/TokenCast.apk) 0.5.0 or later on an Android phone, pick a model and tap **Turn on**.
 2. On the computer, run:
 
    ```bash
@@ -44,7 +44,7 @@ It installs one file, `castcode`, into `~/.castcode/bin` and adds that folder to
 
 3. In TokenCast, open **Server → CastCode → Scan pairing code** and point the camera at the code in your terminal.
 
-CastCode checks that it can reach the phone, then saves it as the `tokencast` provider with the `phone` agent as the default. Type `castcode` in any project folder to start.
+CastCode checks that it can reach the phone (directly on your Wi-Fi, or through the internet bridge when the router keeps devices apart), then saves it as the `tokencast` provider with the `phone` agent as the default. Type `castcode` in any project folder to start.
 
 ## Drive it from your phone
 
@@ -64,6 +64,17 @@ Phone models are small. Qwen3 1.7B to 4B is the useful range for coding; 0.6B mo
 ## Runs next to OpenCode
 
 CastCode keeps its own config in `~/.config/castcode`, its own sessions and data, and its own background service port, so it doesn't touch an OpenCode install on the same machine. It never checks opencode.ai for updates; to update, run the install command again.
+
+## Wi-Fi that keeps devices apart
+
+Many routers, offices and hotels block devices on the same Wi-Fi from talking to each other. CastCode handles this for you: the pairing code also carries a private internet address, and when the computer cannot reach the phone directly, `castcode pair` switches to the internet bridge.
+
+- The phone dials out to your computer over HTTPS and asks for work; nothing listens on the phone, and no ports are opened on your router.
+- CastCode sends model requests to the bridge on `127.0.0.1`, the phone runs them on its own model and streams the answer back.
+- **Open CastCode** on the phone works through the same address, still behind CastCode's password.
+- The bridge starts by itself whenever you run `castcode`. It needs TokenCast 0.5.0 or later.
+
+The bridge uses [OpenTunnel](https://opentunnel.xyz) for the internet address. Your prompts travel to your own computer through it, encrypted with HTTPS; if you would rather keep everything on your network, use USB or a phone hotspot.
 
 ## Phone on USB instead of Wi-Fi
 

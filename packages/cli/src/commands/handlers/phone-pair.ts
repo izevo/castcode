@@ -18,6 +18,7 @@ import { Commands } from "../commands"
 import { Runtime } from "../../framework/runtime"
 import { ServiceConfig } from "../../services/service-config"
 import { isLoopback, serverURLs } from "../../services/service-urls"
+import { PhoneBridge } from "../../services/phone-bridge"
 
 const WAIT_MS = 5 * 60_000
 
@@ -68,24 +69,48 @@ export default Runtime.handler(
           return json({ error: "This pairing code is not valid any more. Run castcode pair again." }, 403)
         if (typeof offer.baseURL !== "string" || typeof offer.apiKey !== "string" || !offer.model?.id)
           return json({ error: "The phone sent incomplete details" }, 400)
-        const from = srv.requestIP(req)?.address?.replace(/^::ffff:/, "")
+        const viaTunnel = /opentunnel\./.test(req.headers.get("host") ?? "")
+        const from = viaTunnel ? undefined : srv.requestIP(req)?.address?.replace(/^::ffff:/, "")
         const reached = await reachPhone(offer, from)
-        if (!reached)
-          return json({ error: `This computer cannot reach the phone at ${offer.baseURL}. Are both on the same Wi-Fi?` }, 502)
-        savePhone({ ...offer, baseURL: reached })
         const pairing = await client.server.pair()
-        finish({ ...offer, reached })
+        if (reached) {
+          await PhoneBridge.clear()
+          savePhone({ ...offer, baseURL: reached })
+          finish({ ...offer, reached })
+          return json({ name, web, connect: new URL(`/auth/connect/${pairing.code}`, web).href, user: "opencode", password })
+        }
+        // No direct path (the router keeps devices apart): bridge through the internet. The phone dials out and polls.
+        const state = PhoneBridge.fresh(endpoint.url)
+        PhoneBridge.write(state)
+        const bridgeWeb = await PhoneBridge.publicURL(state.route).catch(() => undefined)
+        if (!bridgeWeb) return json({ error: "Could not open an internet route on the computer" }, 502)
+        void PhoneBridge.restart()
+        savePhone({ ...offer, baseURL: PhoneBridge.LOCAL_URL })
+        finish({ ...offer, reached: "the internet bridge" })
         return json({
           name,
-          web,
-          connect: new URL(`/auth/connect/${pairing.code}`, web).href,
+          web: bridgeWeb,
+          connect: `${bridgeWeb}/auth/connect/${pairing.code}`,
           user: "opencode",
           password,
+          bridge: `${bridgeWeb}/bridge`,
+          secret: state.secret,
         })
       },
     })
 
-    const link = `tokencast://pair?u=${encodeURIComponent(`http://${lanHost}:${server.port}`)}&t=${token}&n=${encodeURIComponent(name)}`
+    // Routers that keep Wi-Fi devices apart block the LAN address, so the QR also carries an internet address
+    // (OpenTunnel) for the pairing listener; the phone tries the LAN first.
+    process.stdout.write(`  Opening an internet route in case your Wi-Fi keeps devices apart...${EOL}`)
+    const pairRoute = `pair-${randomBytes(5).toString("hex")}`
+    const pairTunnel = yield* Effect.promise(() =>
+      PhoneBridge.attach({ [pairRoute]: `127.0.0.1:${server.port}` }).catch(() => undefined),
+    )
+    const remotePair = pairTunnel?.urls[pairRoute]
+    const link =
+      `tokencast://pair?u=${encodeURIComponent(`http://${lanHost}:${server.port}`)}` +
+      (remotePair ? `&r=${encodeURIComponent(remotePair)}` : "") +
+      `&t=${token}&n=${encodeURIComponent(name)}`
     process.stdout.write(
       [
         "",
@@ -111,7 +136,15 @@ export default Runtime.handler(
     // Give the reply time to reach the phone before closing the listener.
     yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 500)))
     server.stop(true)
+    yield* Effect.promise(() => pairTunnel?.close() ?? Promise.resolve())
     if (!result) return yield* Effect.fail(new Error("No phone answered in time. Run castcode pair again."))
+    if (result.reached === "the internet bridge") {
+      process.stdout.write(`  Your Wi-Fi keeps devices apart, so CastCode reaches the phone through the internet.${EOL}`)
+      const ok = yield* Effect.promise(() => waitForPhone())
+      process.stdout.write(
+        (ok ? "  The phone is connected through the bridge." : "  The bridge is up; the phone will connect when TokenCast's server is on.") + EOL,
+      )
+    }
     process.stdout.write(
       [
         `  Paired with ${result.device || "your phone"}.`,
@@ -124,6 +157,17 @@ export default Runtime.handler(
     )
   }),
 )
+
+async function waitForPhone() {
+  for (let i = 0; i < 60; i++) {
+    const status = await fetch(`http://127.0.0.1:${PhoneBridge.LOCAL_PORT}/__bridge/status`)
+      .then((r) => r.json() as Promise<{ phone: boolean }>)
+      .catch(() => undefined)
+    if (status?.phone) return true
+    await Bun.sleep(1000)
+  }
+  return false
+}
 
 function json(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } })
@@ -158,7 +202,7 @@ async function reachPhone(offer: PhoneOffer, from: string | undefined) {
   for (const base of candidates) {
     const ok = await fetch(`${base}/models`, {
       headers: { authorization: `Bearer ${offer.apiKey}` },
-      signal: AbortSignal.timeout(5000),
+      signal: AbortSignal.timeout(3000),
     })
       .then((res) => res.ok)
       .catch(() => false)

@@ -96,6 +96,7 @@ const Handlers = Runtime.handlers(Commands, {
     update: () => import("./commands/handlers/machine/update"),
   },
   pair: () => import("./commands/handlers/phone-pair"),
+  bridge: () => import("./commands/handlers/bridge"),
   reload: () => import("./commands/handlers/reload"),
   session: {
     list: () => import("./commands/handlers/session/list"),
