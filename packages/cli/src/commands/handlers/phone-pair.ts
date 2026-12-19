@@ -4,6 +4,10 @@
 // it and POSTs its base URL, API key and model to that URL. CastCode checks that it can reach the phone, saves the
 // phone as the "tokencast" provider in its global config, and answers with a one-time sign-in link for its own web
 // interface so the phone can drive the same sessions the terminal shows.
+//
+// Newer phones also send `baseURLs`, every address they can be reached at. CastCode saves them (phone.json) and picks
+// the best path now and on every start: USB cable (adb forward), Wi-Fi, mDNS, the internet bridge, the phone's tunnel.
+// The bridge is set up whenever this computer can open an internet route, so CastCode can fall back to it later.
 import { EOL, hostname, networkInterfaces } from "os"
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from "fs"
 import { join } from "path"
@@ -19,6 +23,7 @@ import { Runtime } from "../../framework/runtime"
 import { ServiceConfig } from "../../services/service-config"
 import { isLoopback, serverURLs } from "../../services/service-urls"
 import { PhoneBridge } from "../../services/phone-bridge"
+import { PhonePath } from "../../services/phone-path"
 
 const WAIT_MS = 5 * 60_000
 
@@ -28,6 +33,9 @@ interface PhoneOffer {
   apiKey: string
   device?: string
   model: { id: string; name?: string; context?: number; output?: number; router?: boolean }
+  /** TokenCast 0.6.2+: every address the phone can be reached at, best first. */
+  baseURLs?: { kind?: string; url?: string }[]
+  port?: number
 }
 
 export default Runtime.handler(
@@ -55,8 +63,9 @@ export default Runtime.handler(
 
     const token = randomBytes(18).toString("base64url")
     const name = hostname().replace(/\.local$/, "")
-    let finish!: (offer: PhoneOffer & { reached: string }) => void
-    const done = new Promise<PhoneOffer & { reached: string }>((resolve) => (finish = resolve))
+    type Paired = PhoneOffer & { reached: string; path: PhonePath.Kind; ms?: number }
+    let finish!: (offer: Paired) => void
+    const done = new Promise<Paired>((resolve) => (finish = resolve))
 
     const server = Bun.serve({
       hostname: "0.0.0.0",
@@ -71,47 +80,67 @@ export default Runtime.handler(
           return json({ error: "The phone sent incomplete details" }, 400)
         const viaTunnel = /opentunnel\./.test(req.headers.get("host") ?? "")
         const from = viaTunnel ? undefined : srv.requestIP(req)?.address?.replace(/^::ffff:/, "")
-        const reached = await reachPhone(offer, from)
-        const pairing = await client.server.pair()
-        if (reached) {
-          await PhoneBridge.clear()
-          savePhone({ ...offer, baseURL: reached })
-          finish({ ...offer, reached })
-          return json({ name, web, connect: new URL(`/auth/connect/${pairing.code}`, web).href, user: "opencode", password })
+        const phone: PhonePath.State = {
+          apiKey: offer.apiKey,
+          device: offer.device,
+          port: offer.port,
+          candidates: PhonePath.fromOffer(offer, from),
         }
-        // No direct path (the router keeps devices apart): bridge through the internet. The phone dials out and polls.
-        const state = PhoneBridge.fresh(endpoint.url)
-        PhoneBridge.write(state)
-        const bridgeWeb = await PhoneBridge.publicURL(state.route).catch(() => undefined)
-        if (!bridgeWeb) return json({ error: "Could not open an internet route on the computer" }, 502)
-        void PhoneBridge.restart()
+        // The bridge is not probed here: the phone learns its new secret from this reply, so it cannot answer yet.
+        const fresh = PhoneBridge.fresh(endpoint.url)
+        const [{ chosen }, pairing, bridgeWeb] = await Promise.all([
+          PhonePath.survey(phone),
+          client.server.pair(),
+          // The fallback for routers that keep devices apart: the phone dials out to this computer and polls.
+          // Set up whenever possible, so the link can switch to it later on its own.
+          PhoneBridge.publicURL(fresh.route).catch(() => undefined),
+        ])
+        if (!chosen && !bridgeWeb)
+          return json({ error: "Could not reach the phone, and could not open an internet route on the computer" }, 502)
+        PhonePath.write({
+          ...phone,
+          chosen: chosen ? { kind: chosen.kind, url: chosen.url, ms: chosen.ms!, at: Date.now() } : undefined,
+        })
+        // CastCode always talks to the local phone link, which picks the path for each request.
         savePhone({ ...offer, baseURL: PhoneBridge.LOCAL_URL })
-        finish({ ...offer, reached: "the internet bridge" })
+        if (bridgeWeb) PhoneBridge.write(fresh)
+        else await PhoneBridge.clear()
+        void PhoneBridge.restart()
+        finish({ ...offer, reached: chosen?.url ?? "the internet bridge", path: chosen?.kind ?? "bridge", ms: chosen?.ms })
+        // The phone reached this computer over the LAN unless the request came through the tunnel or the USB cable
+        // (adb reverse); then it gets the internet address, which works on any network.
+        const site = (viaTunnel || from === "127.0.0.1") && bridgeWeb ? bridgeWeb : web
         return json({
           name,
-          web: bridgeWeb,
-          connect: `${bridgeWeb}/auth/connect/${pairing.code}`,
+          web: site,
+          connect: new URL(`/auth/connect/${pairing.code}`, site).href,
           user: "opencode",
           password,
-          bridge: `${bridgeWeb}/bridge`,
-          secret: state.secret,
+          ...(bridgeWeb ? { bridge: `${bridgeWeb}/bridge`, secret: fresh.secret } : {}),
         })
       },
     })
 
+    // A phone with TokenCast on a USB cable (USB debugging on) pairs with no scan: adb reverse brings the pairing
+    // listener to the phone's localhost, and the same tokencast:// link opens TokenCast there.
+    const pairPort = server.port!
+    const cable = yield* Effect.promise(() => pairOverUsb(pairPort, token, name))
+    let result = cable ? yield* Effect.promise(() => Promise.race([done, Bun.sleep(45_000).then(() => undefined)])) : undefined
+    if (cable && !result) process.stdout.write(`  The phone did not answer over the cable; scan the code instead.${EOL}`)
+
     // Routers that keep Wi-Fi devices apart block the LAN address, so the QR also carries an internet address
     // (OpenTunnel) for the pairing listener; the phone tries the LAN first.
-    process.stdout.write(`  Opening an internet route in case your Wi-Fi keeps devices apart...${EOL}`)
+    if (!result) process.stdout.write(`  Opening an internet route in case your Wi-Fi keeps devices apart...${EOL}`)
     const pairRoute = `pair-${randomBytes(5).toString("hex")}`
-    const pairTunnel = yield* Effect.promise(() =>
-      PhoneBridge.attach({ [pairRoute]: `127.0.0.1:${server.port}` }).catch(() => undefined),
-    )
+    const pairTunnel = result
+      ? undefined
+      : yield* Effect.promise(() => PhoneBridge.attach({ [pairRoute]: `127.0.0.1:${server.port}` }).catch(() => undefined))
     const remotePair = pairTunnel?.urls[pairRoute]
     const link =
       `tokencast://pair?u=${encodeURIComponent(`http://${lanHost}:${server.port}`)}` +
       (remotePair ? `&r=${encodeURIComponent(remotePair)}` : "") +
       `&t=${token}&n=${encodeURIComponent(name)}`
-    process.stdout.write(
+    if (!result) process.stdout.write(
       [
         "",
         "  Pair with your phone",
@@ -130,27 +159,29 @@ export default Runtime.handler(
     )
     if (process.env.CASTCODE_DEBUG_PAIR) process.stdout.write(`  ${link}${EOL}`)
 
-    const result = yield* Effect.promise(() =>
+    result ??= yield* Effect.promise(() =>
       Promise.race([done, new Promise<undefined>((resolve) => setTimeout(() => resolve(undefined), WAIT_MS))]),
     )
     // Give the reply time to reach the phone before closing the listener.
     yield* Effect.promise(() => new Promise((resolve) => setTimeout(resolve, 500)))
     server.stop(true)
     yield* Effect.promise(() => pairTunnel?.close() ?? Promise.resolve())
+    if (cable) yield* Effect.promise(() => PhonePath.sh([cable.adb, "-s", cable.serial, "reverse", "--remove", `tcp:${pairPort}`]))
     if (!result) return yield* Effect.fail(new Error("No phone answered in time. Run castcode pair again."))
-    if (result.reached === "the internet bridge") {
-      process.stdout.write(`  Your Wi-Fi keeps devices apart, so CastCode reaches the phone through the internet.${EOL}`)
+    if (result.path === "bridge") {
+      process.stdout.write(`  Neither a USB cable nor Wi-Fi reaches the phone, so CastCode goes through the internet.${EOL}`)
       const ok = yield* Effect.promise(() => waitForPhone())
       process.stdout.write(
-        (ok ? "  The phone is connected through the bridge." : "  The bridge is up; the phone will connect when TokenCast's server is on.") + EOL,
+        (ok ? "  Connected over the internet (bridge)." : "  The bridge is up; the phone will connect when TokenCast's server is on.") + EOL,
       )
-    }
+    } else process.stdout.write(`  Connected over ${PhonePath.label(result.path)} (${result.ms} ms)${EOL}`)
     process.stdout.write(
       [
         `  Paired with ${result.device || "your phone"}.`,
         result.model.router
           ? `  Model: auto, the phone's free cloud providers first and its own model as backup, at ${result.reached}`
           : `  Model: ${result.model.name ?? result.model.id} at ${result.reached}`,
+        "  CastCode picks the best path on each start: USB cable, then Wi-Fi, then the internet. See castcode phone status.",
         "",
         "  Type castcode in any project folder to start coding with it.",
         "  On the phone, tap Open CastCode to follow along or send prompts.",
@@ -159,6 +190,33 @@ export default Runtime.handler(
     )
   }),
 )
+
+/** Opens TokenCast's pairing on a phone attached over USB. Returns undefined when there is none. */
+async function pairOverUsb(port: number, token: string, name: string) {
+  const adb = PhonePath.adbPath()
+  if (!adb) return undefined
+  const devices = (await PhonePath.usbDevices(adb)).filter((d) => d.state === "device")
+  for (const { serial } of devices) {
+    if (!(await PhonePath.hasTokenCast(serial, adb))) continue
+    if (!(await PhonePath.sh([adb, "-s", serial, "reverse", `tcp:${port}`, `tcp:${port}`])).ok) continue
+    const link =
+      `tokencast://pair?u=${encodeURIComponent(`http://127.0.0.1:${port}`)}&t=${token}&n=${encodeURIComponent(name)}`.replace(/'/g, "%27")
+    const opened = await PhonePath.sh([
+      adb,
+      "-s",
+      serial,
+      "shell",
+      `am start -a android.intent.action.VIEW -d '${link}' dev.tokencast`,
+    ])
+    if (!opened.ok || /Error/.test(opened.out + opened.err)) {
+      await PhonePath.sh([adb, "-s", serial, "reverse", "--remove", `tcp:${port}`])
+      continue
+    }
+    process.stdout.write(`  Found TokenCast on the phone on the USB cable; pairing over the cable. Confirm on the phone if it asks.${EOL}`)
+    return { adb, serial }
+  }
+  return undefined
+}
 
 async function waitForPhone() {
   for (let i = 0; i < 60; i++) {
@@ -189,27 +247,6 @@ function pickLan(urls: string[]) {
   if (found) return found.replace(/\/+$/, "")
   for (const list of Object.values(networkInterfaces()))
     for (const item of list ?? []) if (item.family === "IPv4" && !item.internal) return `http://${item.address}`
-  return undefined
-}
-
-// The phone reports its Wi-Fi address; when that is wrong (several networks, USB forwarding), try the address the
-// request came from. CASTCODE_PHONE_URL forces one, e.g. http://127.0.0.1:8080/v1 after `adb forward tcp:8080 tcp:8080`.
-async function reachPhone(offer: PhoneOffer, from: string | undefined) {
-  const reported = offer.baseURL.replace(/\/+$/, "")
-  const candidates = process.env.CASTCODE_PHONE_URL ? [process.env.CASTCODE_PHONE_URL.replace(/\/+$/, "")] : [reported]
-  if (!process.env.CASTCODE_PHONE_URL && from) {
-    const u = new URL(reported)
-    candidates.push(`${u.protocol}//${from.includes(":") ? `[${from}]` : from}:${u.port || 8080}${u.pathname}`)
-  }
-  for (const base of candidates) {
-    const ok = await fetch(`${base}/models`, {
-      headers: { authorization: `Bearer ${offer.apiKey}` },
-      signal: AbortSignal.timeout(3000),
-    })
-      .then((res) => res.ok)
-      .catch(() => false)
-    if (ok) return base
-  }
   return undefined
 }
 

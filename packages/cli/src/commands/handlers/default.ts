@@ -15,7 +15,7 @@ import { Service } from "@opencode/client/effect/service"
 import { OpenCode } from "@opencode/client/promise"
 import { findSession } from "../../session-target"
 import { errorMessage } from "../../util/error"
-import { PhoneBridge } from "../../services/phone-bridge"
+import { PhoneLink } from "../../services/phone-link"
 
 export default Runtime.handler(Commands, (input) =>
   Effect.gen(function* () {
@@ -46,8 +46,8 @@ export default Runtime.handler(Commands, (input) =>
       Effect.forever,
       Effect.forkScoped,
     )
-    // A phone paired through the tunnel bridge needs `castcode bridge` running for model requests.
-    yield* Effect.promise(() => PhoneBridge.ensureRunning().catch(() => false))
+    // Pick the best path to the paired phone (USB, Wi-Fi, bridge, tunnel); keeps `castcode bridge` running if set up.
+    yield* Effect.promise(() => PhoneLink.connect().catch(() => undefined))
     const server = yield* ServerConnection.resolve({
       server: requestedServer,
       standalone: input.standalone,

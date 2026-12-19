@@ -631,6 +631,14 @@ const Root = Spec.make(typeof OPENCODE_CLI_NAME === "string" ? OPENCODE_CLI_NAME
         ),
       },
     }),
+    Spec.make("phone", {
+      description: "The paired TokenCast phone",
+      commands: [
+        Spec.make("status", {
+          description: "Show how CastCode reaches the phone (USB cable, Wi-Fi or the internet) and each path's latency",
+        }),
+      ],
+    }),
     Spec.make("bridge", {
       description: "Relay model requests to a TokenCast phone through the internet (started automatically)",
       params: {},

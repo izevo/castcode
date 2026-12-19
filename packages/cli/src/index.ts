@@ -97,6 +97,9 @@ const Handlers = Runtime.handlers(Commands, {
   },
   pair: () => import("./commands/handlers/phone-pair"),
   bridge: () => import("./commands/handlers/bridge"),
+  phone: {
+    status: () => import("./commands/handlers/phone/status"),
+  },
   reload: () => import("./commands/handlers/reload"),
   session: {
     list: () => import("./commands/handlers/session/list"),
