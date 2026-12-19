@@ -27,7 +27,7 @@ interface PhoneOffer {
   baseURL: string
   apiKey: string
   device?: string
-  model: { id: string; name?: string; context?: number; output?: number }
+  model: { id: string; name?: string; context?: number; output?: number; router?: boolean }
 }
 
 export default Runtime.handler(
@@ -148,7 +148,9 @@ export default Runtime.handler(
     process.stdout.write(
       [
         `  Paired with ${result.device || "your phone"}.`,
-        `  Model: ${result.model.name ?? result.model.id} at ${result.reached}`,
+        result.model.router
+          ? `  Model: auto, the phone's free cloud providers first and its own model as backup, at ${result.reached}`
+          : `  Model: ${result.model.name ?? result.model.id} at ${result.reached}`,
         "",
         "  Type castcode in any project folder to start coding with it.",
         "  On the phone, tap Open CastCode to follow along or send prompts.",
@@ -227,12 +229,14 @@ function savePhone(offer: PhoneOffer) {
     settings: { baseURL: offer.baseURL, apiKey: offer.apiKey },
     models: {
       [offer.model.id]: {
-        name: `${offer.model.name ?? offer.model.id} on my phone`,
+        name: offer.model.router ? "Free cloud models via my phone" : `${offer.model.name ?? offer.model.id} on my phone`,
         limit: { context, output: Math.min(offer.model.output ?? 2048, Math.floor(context / 4)) },
       },
     },
   })
   set(["model"], `tokencast/${offer.model.id}`)
-  set(["default_agent"], "phone")
+  // The router serves big free cloud models (the phone's own model is only the backup), so they get the full agent;
+  // a small model on the phone alone gets the compact "phone" agent.
+  set(["default_agent"], offer.model.router ? "build" : "phone")
   writeFileSync(file, text)
 }
